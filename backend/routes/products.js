@@ -3,17 +3,22 @@ const { v4: uuidv4 } = require('uuid');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const pool = require('../db/pool');
 const authMiddleware = require('../middleware/auth');
 const requireRole = authMiddleware.requireRole;
 const errorResponse = require('../utils/errorResponse');
 const formatProduct = require('../utils/formatProduct');
 const {
+  saveMediaBuffer,
+  deleteMediaByUrl,
+  loadImageBufferFromUrl,
+} = require('../utils/mediaStore');
+const {
   enhanceProductImage,
   analyzeProductImage,
   extractProductAttributes,
   generatePricingIntelligence,
-  mimeToExtension,
 } = require('../utils/geminiService');
 const { transcribeAudio } = require('../utils/assemblyService');
 const { transcribeWithBhashini } = require('../utils/bhashiniService');
@@ -21,36 +26,26 @@ const { transcribeWithBhashini } = require('../utils/bhashiniService');
 
 const router = express.Router();
 
-// ─── Multer setup for file uploads ──────────────────────────────────────────
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, path.join(__dirname, '..', 'uploads'));
-  },
-  filename: (req, file, cb) => {
-    let ext = path.extname(file.originalname || '');
-    if (!ext || ext === '.') {
-      const mimeExtMap = {
-        'image/jpeg': '.jpg',
-        'image/jpg': '.jpg',
-        'image/png': '.png',
-        'image/webp': '.webp',
-        'audio/webm': '.webm',
-        'audio/wav': '.wav',
-        'audio/mp3': '.mp3',
-        'audio/mpeg': '.mp3',
-        'audio/ogg': '.ogg',
-        'audio/mp4': '.m4a',
-        'audio/x-m4a': '.m4a',
-      };
-      ext = mimeExtMap[file.mimetype] || '.jpg';
-    }
-    cb(null, `${uuidv4()}${ext}`);
-  },
-});
+// ─── Multer setup (in-memory storage; media goes to Neon PostgreSQL, temp audio is deleted) ──
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 50 * 1024 * 1024 }, // 50MB for raw high-res camera captures
 });
+
+function resolveAudioExt(file) {
+  const ext = path.extname(file?.originalname || '');
+  if (ext && ext !== '.') return ext;
+  const mimeExtMap = {
+    'audio/webm': '.webm',
+    'audio/wav': '.wav',
+    'audio/mp3': '.mp3',
+    'audio/mpeg': '.mp3',
+    'audio/ogg': '.ogg',
+    'audio/mp4': '.m4a',
+    'audio/x-m4a': '.m4a',
+  };
+  return mimeExtMap[file?.mimetype] || '.webm';
+}
 
 // ─── Helper: fetch product row by ID ────────────────────────────────────────
 async function getProductById(productId) {
@@ -199,18 +194,30 @@ router.post('/:id/image', authMiddleware, requireRole('artisan'), upload.single(
       return errorResponse(res, 403, 'You do not have permission to modify this product');
     }
 
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       return errorResponse(res, 400, 'Image file is required (field name: "image")');
     }
 
-    const originalUrl = `/uploads/${req.file.filename}`;
-    let enhancedUrl = originalUrl; // fallback: use original if enhancement fails
+    const imageBuffer = req.file.buffer;
+    const imageMime = req.file.mimetype || 'image/jpeg';
 
-    // ─── Save uploaded image immediately & respond without blocking UI ──
+    // Store image directly in Neon PostgreSQL (media_assets)
+    const saved = await saveMediaBuffer(imageBuffer, imageMime);
+    const originalUrl = saved.url;
+    const enhancedUrl = originalUrl; // fallback: use original if enhancement fails
+
     await pool.query(
       'UPDATE products SET images_original_url = $1, images_enhanced_url = $2 WHERE product_id = $3',
       [originalUrl, enhancedUrl, req.params.id]
     );
+
+    // Clean up any previous media rows replaced by this upload
+    if (row.images_original_url && row.images_original_url !== originalUrl) {
+      await deleteMediaByUrl(row.images_original_url).catch(() => {});
+    }
+    if (row.images_enhanced_url && row.images_enhanced_url !== row.images_original_url && row.images_enhanced_url !== enhancedUrl) {
+      await deleteMediaByUrl(row.images_enhanced_url).catch(() => {});
+    }
 
     // Respond immediately so mobile and desktop uploads complete instantly
     res.status(200).json({
@@ -223,22 +230,15 @@ router.post('/:id/image', authMiddleware, requireRole('artisan'), upload.single(
     // ─── Async background enhancement (non-blocking) ────────────────────
     setImmediate(async () => {
       try {
-        if (!fs.existsSync(req.file.path)) return;
-        const imageBuffer = fs.readFileSync(req.file.path);
-        const result = await enhanceProductImage(imageBuffer, req.file.mimetype);
+        const result = await enhanceProductImage(imageBuffer, imageMime);
 
         if (result && result.buffer && result.buffer.length > 0) {
-          const ext = mimeToExtension(result.mimeType);
-          const enhancedFilename = `enhanced_${uuidv4()}${ext}`;
-          const enhancedPath = path.join(__dirname, '..', 'uploads', enhancedFilename);
-
-          fs.writeFileSync(enhancedPath, result.buffer);
-          const bgEnhancedUrl = `/uploads/${enhancedFilename}`;
+          const savedEnhanced = await saveMediaBuffer(result.buffer, result.mimeType || 'image/png');
           await pool.query(
             'UPDATE products SET images_enhanced_url = $1 WHERE product_id = $2',
-            [bgEnhancedUrl, req.params.id]
+            [savedEnhanced.url, req.params.id]
           );
-          console.log(`✅ Background enhanced image saved: ${bgEnhancedUrl}`);
+          console.log(`✅ Background enhanced image saved to Neon DB: ${savedEnhanced.url}`);
         }
       } catch (enhanceErr) {
         console.warn(
@@ -265,15 +265,20 @@ router.post('/:id/enhanced-image', authMiddleware, requireRole('artisan'), uploa
     if (row.artisan_id !== req.artisan_id) {
       return errorResponse(res, 403, 'You do not have permission to modify this product');
     }
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       return errorResponse(res, 400, 'Image file is required');
     }
 
-    const enhancedUrl = `/uploads/${req.file.filename}`;
+    const saved = await saveMediaBuffer(req.file.buffer, req.file.mimetype || 'image/png');
+    const enhancedUrl = saved.url;
     await pool.query(
       'UPDATE products SET images_enhanced_url = $1 WHERE product_id = $2',
       [enhancedUrl, req.params.id]
     );
+
+    if (row.images_enhanced_url && row.images_enhanced_url !== row.images_original_url) {
+      await deleteMediaByUrl(row.images_enhanced_url).catch(() => {});
+    }
 
     res.status(200).json({
       images: {
@@ -302,58 +307,55 @@ router.post('/:id/remove-background', authMiddleware, requireRole('artisan'), up
     }
 
     const mode = req.body?.mode || req.query?.mode || 'studio';
-    let inputPath = null;
+    let sourceBuffer = null;
+    let sourceMime = 'image/jpeg';
     let originalUrl = row.images_original_url;
 
     // 1. If client provided the image file directly, use it
-    if (req.file && req.file.path && fs.existsSync(req.file.path)) {
-      inputPath = req.file.path;
-      originalUrl = `/uploads/${req.file.filename}`;
+    if (req.file && req.file.buffer && req.file.buffer.length > 0) {
+      sourceBuffer = req.file.buffer;
+      sourceMime = req.file.mimetype || 'image/jpeg';
+      const savedOriginal = await saveMediaBuffer(sourceBuffer, sourceMime);
+      originalUrl = savedOriginal.url;
       await pool.query(
         'UPDATE products SET images_original_url = $1 WHERE product_id = $2',
         [originalUrl, req.params.id]
       );
+      if (row.images_original_url && row.images_original_url !== row.images_enhanced_url) {
+        await deleteMediaByUrl(row.images_original_url).catch(() => {});
+      }
     } else {
-      // 2. Otherwise use existing original image from database
-      if (!row.images_original_url) {
+      // 2. Otherwise load existing image from Neon DB / URL
+      const sourceUrl = row.images_original_url || row.images_enhanced_url;
+      if (!sourceUrl) {
         return errorResponse(res, 400, 'Product has no original image to process. Please upload a photo first.');
       }
 
-      const originalBasename = path.basename(row.images_original_url.split('?')[0]);
-      inputPath = path.join(__dirname, '..', 'uploads', originalBasename);
-
-      if (!fs.existsSync(inputPath)) {
-        // If image URL is external or on cloud backend, attempt to fetch it
-        if (/^https?:\/\//i.test(row.images_original_url)) {
-          try {
-            const fetchRes = await fetch(row.images_original_url);
-            if (fetchRes.ok) {
-              const arrayBuf = await fetchRes.arrayBuffer();
-              fs.writeFileSync(inputPath, Buffer.from(arrayBuf));
-            }
-          } catch (dlErr) {
-            console.warn('Could not fetch external image for background removal:', dlErr.message);
-          }
-        }
-      }
-
-      if (!fs.existsSync(inputPath)) {
+      const loaded = await loadImageBufferFromUrl(sourceUrl);
+      if (!loaded) {
         return errorResponse(res, 404, 'Original photo file not found on server. Please retake or re-upload your craft photo.');
       }
+      sourceBuffer = loaded.buffer;
+      sourceMime = loaded.mimeType;
     }
 
-    const { removeBackgroundFromFile } = require('../utils/backgroundRemovalService');
-    const { enhancedUrl } = await removeBackgroundFromFile(inputPath, mode);
+    const { removeBackgroundFromBuffer } = require('../utils/backgroundRemovalService');
+    const { buffer: enhancedBuffer, mimeType: enhancedMime } = await removeBackgroundFromBuffer(sourceBuffer, sourceMime, mode);
+    const savedEnhanced = await saveMediaBuffer(enhancedBuffer, enhancedMime);
 
     await pool.query(
       'UPDATE products SET images_enhanced_url = $1 WHERE product_id = $2',
-      [enhancedUrl, req.params.id]
+      [savedEnhanced.url, req.params.id]
     );
+
+    if (row.images_enhanced_url && row.images_enhanced_url !== originalUrl) {
+      await deleteMediaByUrl(row.images_enhanced_url).catch(() => {});
+    }
 
     res.status(200).json({
       images: {
         original_url: originalUrl,
-        enhanced_url: enhancedUrl,
+        enhanced_url: savedEnhanced.url,
       },
     });
   } catch (err) {
@@ -377,36 +379,46 @@ router.post('/:id/voice', authMiddleware, requireRole('artisan'), upload.single(
       return errorResponse(res, 403, 'You do not have permission to modify this product');
     }
 
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       return errorResponse(res, 400, 'Audio file is required (field name: "audio")');
     }
 
     const preferredLanguage = req.body.language || null;
+    const tempAudioPath = path.join(os.tmpdir(), `voice_${uuidv4()}${resolveAudioExt(req.file)}`);
+    fs.writeFileSync(tempAudioPath, req.file.buffer);
+
     let transcriptText = '';
     let languageCode = preferredLanguage || 'ta';
     let confidence = 0.95;
 
-    // 1. Attempt Bhashini (MeitY Govt AI) if credentials are provided in .env
-    if (process.env.BHASHINI_USER_ID && process.env.BHASHINI_API_KEY) {
-      try {
-        console.log(`🇮🇳 [Voice Pipeline] Calling Bhashini ULCA Speech Recognition (${preferredLanguage || 'auto'})...`);
-        const bhashiniRes = await transcribeWithBhashini(req.file.path, preferredLanguage);
-        transcriptText = bhashiniRes.text;
-        languageCode = bhashiniRes.languageCode;
-        confidence = bhashiniRes.confidence;
-        console.log(`✅ [Voice Pipeline] Bhashini successfully transcribed audio!`);
-      } catch (bhashiniErr) {
-        console.warn(`⚠️ [Voice Pipeline] Bhashini transcription failed (${bhashiniErr.message}). Seamlessly falling back to AssemblyAI...`);
+    try {
+      // 1. Attempt Bhashini (MeitY Govt AI) if credentials are provided in .env
+      if (process.env.BHASHINI_USER_ID && process.env.BHASHINI_API_KEY) {
+        try {
+          console.log(`🇮🇳 [Voice Pipeline] Calling Bhashini ULCA Speech Recognition (${preferredLanguage || 'auto'})...`);
+          const bhashiniRes = await transcribeWithBhashini(tempAudioPath, preferredLanguage);
+          transcriptText = bhashiniRes.text;
+          languageCode = bhashiniRes.languageCode;
+          confidence = bhashiniRes.confidence;
+          console.log(`✅ [Voice Pipeline] Bhashini successfully transcribed audio!`);
+        } catch (bhashiniErr) {
+          console.warn(`⚠️ [Voice Pipeline] Bhashini transcription failed (${bhashiniErr.message}). Seamlessly falling back to AssemblyAI...`);
+        }
       }
-    }
 
-    // 2. Fallback to AssemblyAI if Bhashini was not configured or threw an error
-    if (!transcriptText) {
-      console.log(`🎙️ [AssemblyAI] Transcribing voice input: ${req.file.originalname} (${req.file.path}) [Language: ${preferredLanguage || 'auto-detect'}]`);
-      const assemblyRes = await transcribeAudio(req.file.path, preferredLanguage);
-      transcriptText = assemblyRes.text;
-      languageCode = assemblyRes.languageCode;
-      confidence = assemblyRes.confidence;
+      // 2. Fallback to AssemblyAI if Bhashini was not configured or threw an error
+      if (!transcriptText) {
+        console.log(`🎙️ [AssemblyAI] Transcribing voice input: ${req.file.originalname} [Language: ${preferredLanguage || 'auto-detect'}]`);
+        const assemblyRes = await transcribeAudio(tempAudioPath, preferredLanguage);
+        transcriptText = assemblyRes.text;
+        languageCode = assemblyRes.languageCode;
+        confidence = assemblyRes.confidence;
+      }
+    } finally {
+      // Always delete temporary audio immediately after transcription
+      if (fs.existsSync(tempAudioPath)) {
+        try { fs.unlinkSync(tempAudioPath); } catch {}
+      }
     }
 
     console.log(`🤖 [Gemini] Interpreting transcript and extracting attributes (language: ${languageCode})...`);
@@ -470,17 +482,12 @@ router.post('/:id/catalogue', authMiddleware, requireRole('artisan'), async (req
     let catalogueFields = null;
 
     // ─── Attempt Gemini-powered catalogue generation from image ──────
-    const imageUrl = row.images_original_url;
+    const imageUrl = row.images_enhanced_url || row.images_original_url;
     if (imageUrl) {
       try {
-        const imagePath = path.join(__dirname, '..', imageUrl);
-        if (fs.existsSync(imagePath)) {
-          const imageBuffer = fs.readFileSync(imagePath);
-          const ext = path.extname(imagePath).toLowerCase();
-          const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
-          const mimeType = mimeMap[ext] || 'image/jpeg';
-
-          const analysis = await analyzeProductImage(imageBuffer, mimeType);
+        const loadedImage = await loadImageBufferFromUrl(imageUrl);
+        if (loadedImage) {
+          const analysis = await analyzeProductImage(loadedImage.buffer, loadedImage.mimeType);
 
           if (analysis) {
             const { GoogleGenAI } = require('@google/genai');
@@ -722,10 +729,19 @@ router.put('/:id/publish', authMiddleware, requireRole('artisan'), async (req, r
       );
     }
 
-    await pool.query(
-      "UPDATE products SET status = 'published' WHERE product_id = $1",
-      [req.params.id]
-    );
+    // Remove redundant non-enhanced original image from Neon DB once published
+    if (row.images_enhanced_url && row.images_original_url && row.images_original_url !== row.images_enhanced_url) {
+      await deleteMediaByUrl(row.images_original_url).catch(() => {});
+      await pool.query(
+        "UPDATE products SET status = 'published', images_original_url = NULL WHERE product_id = $1",
+        [req.params.id]
+      );
+    } else {
+      await pool.query(
+        "UPDATE products SET status = 'published' WHERE product_id = $1",
+        [req.params.id]
+      );
+    }
 
     res.status(200).json({ status: 'published' });
   } catch (err) {

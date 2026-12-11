@@ -8,6 +8,7 @@ const fs = require('fs');
 const pool = require('./db/pool');
 const authRoutes = require('./routes/auth');
 const productRoutes = require('./routes/products');
+const { getMediaById } = require('./utils/mediaStore');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -40,8 +41,26 @@ async function initDb() {
 app.use(cors());
 app.use(express.json());
 
-// Serve uploaded files statically
+// Serve uploaded files statically (legacy fallback) and DB-stored media assets
 app.use('/uploads', express.static(uploadsDir));
+
+const handleMediaServe = async (req, res) => {
+  try {
+    const asset = await getMediaById(req.params.id);
+    if (!asset) {
+      return res.status(404).json({ error: true, message: 'Media not found', code: 404 });
+    }
+    res.setHeader('Content-Type', asset.mime_type || 'image/png');
+    res.setHeader('Content-Length', asset.size_bytes || asset.data.length);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.status(200).send(asset.data);
+  } catch (err) {
+    console.error('Media serve error:', err);
+    return res.status(500).json({ error: true, message: 'Failed to load media', code: 500 });
+  }
+};
+app.get('/media/:id', handleMediaServe);
+app.get('/api/v1/media/:id', handleMediaServe);
 
 // ─── Routes ─────────────────────────────────────────────────────────────────
 app.use('/api/v1/auth', authRoutes);

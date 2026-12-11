@@ -62,3 +62,12 @@ CREATE INDEX IF NOT EXISTS idx_products_status ON products(status);
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
 CREATE INDEX IF NOT EXISTS idx_products_craft_type ON products(craft_type);
 CREATE INDEX IF NOT EXISTS idx_otps_mobile_number ON otps(mobile_number);
+
+-- Media assets table (stores product images directly in PostgreSQL)
+CREATE TABLE IF NOT EXISTS media_assets (
+  id UUID PRIMARY KEY,
+  mime_type VARCHAR(100) NOT NULL,
+  data BYTEA NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
