@@ -1,18 +1,40 @@
 /**
- * Gemini Vision API Service
+ * Gemini Vision & Text Intelligence Service
  *
- * Provides two independent functions:
+ * Provides:
  *   - enhanceProductImage: image-to-image editing via Gemini (returns enhanced image buffer)
  *   - analyzeProductImage: image understanding/analysis (returns structured text)
+ *   - extractProductAttributes: structured extraction from voice transcript
+ *   - generateCatalogueFields: single-call multimodal product title/category/craft/material/keywords/description
+ *   - generatePricingIntelligence: tailored INR pricing intelligence
  *
- * Uses @google/genai SDK v2.x with the gemini-3.6-flash model.
  * API key is read exclusively from process.env.GEMINI_API_KEY — never hardcoded.
  */
 
 const { GoogleGenAI } = require('@google/genai');
 
-// ─── Constants ──────────────────────────────────────────────────────────────
-const IMAGE_MODEL = 'gemini-3.6-flash';
+// ─── Model fallback chains ──────────────────────────────────────────────────
+const TEXT_VISION_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+];
+const IMAGE_EDIT_MODELS = [
+  'gemini-3.1-flash-image',
+  'gemini-3.6-flash',
+];
+
+const ALLOWED_CATEGORIES = [
+  'Pottery & Terracotta',
+  'Textiles & Handloom',
+  'Paintings & Wall Art',
+  'Woodcraft & Bamboo',
+  'Metalwork & Brass',
+  'Jewellery & Accessories',
+  'Home Decor',
+  'Handicrafts',
+];
 
 // ─── Lazy-initialised client (created on first call) ────────────────────────
 let _ai = null;
@@ -31,6 +53,39 @@ function getClient() {
   return _ai;
 }
 
+function redactError(err) {
+  return (err?.message || String(err)).replace(process.env.GEMINI_API_KEY || '', '[REDACTED]');
+}
+
+async function generateWithFallback(buildRequest, { models = TEXT_VISION_MODELS, timeoutMs = 12000 } = {}) {
+  const ai = getClient();
+  let lastErr = null;
+
+  for (const model of models) {
+    try {
+      const apiPromise = ai.models.generateContent(buildRequest(model));
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`Model ${model} timed out after ${timeoutMs}ms`)), timeoutMs)
+      );
+      return await Promise.race([apiPromise, timeoutPromise]);
+    } catch (err) {
+      lastErr = err;
+      console.warn(`⚠ Gemini model ${model} unavailable: ${redactError(err).slice(0, 160)}`);
+    }
+  }
+
+  throw lastErr || new Error('All Gemini models failed');
+}
+
+function parseJsonResponse(rawText) {
+  const cleaned = (rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned);
+}
+
 // ─── MIME type → file extension mapping ─────────────────────────────────────
 function mimeToExtension(mimeType) {
   const map = {
@@ -42,54 +97,196 @@ function mimeToExtension(mimeType) {
   return map[mimeType] || '.png';
 }
 
+// ─── Deterministic Craft Keyword Inference (used when AI models are unreachable) ──
+const CRAFT_RULES = [
+  {
+    patterns: ['flower pot', 'flowerpot', 'planter', 'vase', 'terracotta', 'clay pot', 'earthen', 'ceramic', 'mug', 'cup', 'pottery', 'kulhad', 'diya'],
+    category: 'Pottery & Terracotta',
+    craft_type: 'Pottery & Terracotta',
+    material: 'Natural Clay, Terracotta, Ceramic Glaze',
+    technique: 'Wheel Throwing & Kiln Firing',
+    nounMap: [
+      ['flower pot', 'Handcrafted Clay Flower Pot'],
+      ['flowerpot', 'Handcrafted Clay Flower Pot'],
+      ['planter', 'Handcrafted Terracotta Planter'],
+      ['vase', 'Handcrafted Ceramic Flower Vase'],
+      ['mug', 'Handcrafted Ceramic Mug'],
+      ['cup', 'Handcrafted Pottery Cup'],
+      ['diya', 'Handcrafted Terracotta Diya'],
+      ['pot', 'Handcrafted Terracotta Pot'],
+    ],
+  },
+  {
+    patterns: ['bamboo', 'cane', 'rattan', 'wood', 'wooden', 'teak', 'rosewood', 'sandalwood', 'carving', 'pen stand', 'basket', 'palm leaf', 'areca'],
+    category: 'Woodcraft & Bamboo',
+    craft_type: 'Bamboo & Woodcraft',
+    material: 'Natural Bamboo, Seasoned Wood',
+    technique: 'Traditional Hand Weaving & Carving',
+    nounMap: [
+      ['pen stand', 'Handwoven Bamboo Pen Stand'],
+      ['pen holder', 'Handwoven Bamboo Pen Stand'],
+      ['basket', 'Handwoven Bamboo Basket'],
+      ['fountain', 'Handcrafted Bamboo Tabletop Fountain'],
+      ['lantern', 'Handwoven Bamboo Lantern Lamp'],
+      ['lamp', 'Handwoven Bamboo Lamp'],
+      ['plate', 'Handcrafted Areca Palm Leaf Plates'],
+      ['mug', 'Handcrafted Carved Bamboo Mug'],
+    ],
+  },
+  {
+    patterns: ['saree', 'silk', 'cotton', 'handloom', 'shawl', 'pashmina', 'embroidery', 'fabric', 'kurta', 'dupatta', 'scarf', 'weave', 'loom'],
+    category: 'Textiles & Handloom',
+    craft_type: 'Handloom Weaving',
+    material: 'Natural Cotton, Handspun Silk',
+    technique: 'Traditional Handloom Weaving',
+    nounMap: [
+      ['saree', 'Handloom Woven Saree'],
+      ['shawl', 'Handwoven Artisan Shawl'],
+      ['dupatta', 'Handcrafted Handloom Dupatta'],
+      ['scarf', 'Handwoven Natural Dye Scarf'],
+    ],
+  },
+  {
+    patterns: ['painting', 'madhubani', 'warli', 'tanjore', 'pattachitra', 'kalamkari', 'canvas', 'portrait', 'mural', 'wall art'],
+    category: 'Paintings & Wall Art',
+    craft_type: 'Traditional Folk Painting',
+    material: 'Natural Pigments, Handmade Paper / Canvas',
+    technique: 'Hand Painting & Fine Detailing',
+    nounMap: [
+      ['madhubani', 'Hand-Painted Madhubani Artwork'],
+      ['warli', 'Hand-Painted Warli Folk Art'],
+      ['tanjore', 'Traditional Tanjore Painting'],
+      ['painting', 'Handcrafted Traditional Painting'],
+    ],
+  },
+  {
+    patterns: ['brass', 'bronze', 'copper', 'dokra', 'dhokra', 'metal', 'bell', 'idol', 'statue', 'urli'],
+    category: 'Metalwork & Brass',
+    craft_type: 'Traditional Metalwork',
+    material: 'Solid Brass, Bronze Alloy',
+    technique: 'Lost-Wax Casting & Hand Engraving',
+    nounMap: [
+      ['urli', 'Handcrafted Brass Urli Bowl'],
+      ['idol', 'Handcrafted Brass Artisan Idol'],
+      ['bell', 'Handcrafted Brass Temple Bell'],
+      ['lamp', 'Handcrafted Brass Oil Lamp'],
+    ],
+  },
+  {
+    patterns: ['necklace', 'earring', 'bangle', 'bracelet', 'ring', 'jewellery', 'jewelry', 'beads', 'anklet', 'pendant'],
+    category: 'Jewellery & Accessories',
+    craft_type: 'Handmade Artisan Jewellery',
+    material: 'Natural Beads, Brass, Artisan Thread',
+    technique: 'Handcrafted Beading & Filigree',
+    nounMap: [
+      ['necklace', 'Handcrafted Artisan Necklace'],
+      ['earring', 'Handmade Artisan Earrings'],
+      ['bangle', 'Handcrafted Artisan Bangles'],
+    ],
+  },
+  {
+    patterns: ['decor', 'wall hanging', 'dreamcatcher', 'candle', 'holder', 'showpiece', 'lantern', 'fountain', 'flower'],
+    category: 'Home Decor',
+    craft_type: 'Artisan Home Decor',
+    material: 'Natural Eco-Friendly Craft Materials',
+    technique: 'Handcrafted Assembly & Finishing',
+    nounMap: [
+      ['wall hanging', 'Handcrafted Wall Hanging Decor'],
+      ['flower', 'Handcrafted Decorative Floral Craft'],
+      ['showpiece', 'Handcrafted Artisan Showpiece'],
+    ],
+  },
+];
+
+function inferCraftMetadataFromText(text = '') {
+  const lower = String(text || '').toLowerCase();
+
+  // Check explicit material override first (e.g., "flower pot made of bamboo")
+  let explicitMaterial = null;
+  if (lower.includes('bamboo')) explicitMaterial = 'Natural Bamboo';
+  else if (lower.includes('wood') || lower.includes('teak') || lower.includes('rosewood')) explicitMaterial = 'Seasoned Natural Wood';
+  else if (lower.includes('brass') || lower.includes('bronze') || lower.includes('copper')) explicitMaterial = 'Solid Brass / Metal Alloy';
+  else if (lower.includes('silk') || lower.includes('cotton')) explicitMaterial = 'Handspun Cotton & Silk';
+  else if (lower.includes('clay') || lower.includes('terracotta') || lower.includes('ceramic')) explicitMaterial = 'Natural Clay, Terracotta';
+
+  for (const rule of CRAFT_RULES) {
+    const matched = rule.patterns.some((p) => lower.includes(p));
+    if (!matched) continue;
+
+    let inferredName = null;
+    for (const [needle, title] of rule.nounMap) {
+      if (lower.includes(needle)) {
+        inferredName = title;
+        break;
+      }
+    }
+
+    // Adjust title & category when explicit material differs (e.g., bamboo flower pot)
+    let category = rule.category;
+    let craftType = rule.craft_type;
+    let material = explicitMaterial || rule.material;
+    if (explicitMaterial === 'Natural Bamboo' && inferredName && inferredName.includes('Clay')) {
+      inferredName = inferredName.replace('Clay', 'Bamboo');
+      category = 'Woodcraft & Bamboo';
+      craftType = 'Bamboo Craft';
+    }
+
+    return {
+      product_name: inferredName || `Handcrafted ${craftType} Piece`,
+      category,
+      craft_type: craftType,
+      material,
+      production_technique: rule.technique,
+      keywords: Array.from(new Set([
+        ...rule.patterns.filter((p) => lower.includes(p)),
+        category.toLowerCase(),
+        'handmade',
+        'indian handicraft',
+        'artisan craft',
+      ])).slice(0, 8),
+    };
+  }
+
+  return null;
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // enhanceProductImage
-//
-// Sends the uploaded product image to Gemini and requests an enhanced version
-// suitable for e-commerce cataloguing. Returns { buffer, mimeType } on success,
-// or null if the model cannot produce an image.
-//
-// This function is INDEPENDENT of analyzeProductImage.
 // ═════════════════════════════════════════════════════════════════════════════
 async function enhanceProductImage(imageBuffer, mimeType) {
   try {
-    const ai = getClient();
     const base64Data = imageBuffer.toString('base64');
 
-    const apiPromise = ai.models.generateContent({
-      model: IMAGE_MODEL,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text:
-                'You are a professional product photographer. Enhance this artisan handicraft product image for an e-commerce catalogue. ' +
-                'Improve lighting and color balance. Make the product stand out with a clean, white background. ' +
-                'Keep the product itself exactly as-is — do not alter, distort, or remove any part of the craft. ' +
-                'Return only the enhanced image.',
-            },
-            {
-              inlineData: {
-                mimeType,
-                data: base64Data,
+    const response = await generateWithFallback(
+      (model) => ({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text:
+                  'You are a professional product photographer. Enhance this artisan handicraft product image for an e-commerce catalogue. ' +
+                  'Improve lighting and color balance. Make the product stand out with a clean, white background. ' +
+                  'Keep the product itself exactly as-is — do not alter, distort, or remove any part of the craft. ' +
+                  'Return only the enhanced image.',
               },
-            },
-          ],
+              {
+                inlineData: {
+                  mimeType,
+                  data: base64Data,
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['IMAGE'],
         },
-      ],
-      config: {
-        responseModalities: ['IMAGE'],
-      },
-    });
-
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Gemini image enhancement timed out')), 5000)
+      }),
+      { models: IMAGE_EDIT_MODELS, timeoutMs: 7000 }
     );
 
-    const response = await Promise.race([apiPromise, timeoutPromise]);
-
-    // Extract the generated image from response candidates
     const candidates = response.candidates || [];
     for (const candidate of candidates) {
       const parts = candidate.content?.parts || [];
@@ -105,35 +302,23 @@ async function enhanceProductImage(imageBuffer, mimeType) {
       }
     }
 
-    // Model returned a response but no image data
-    console.warn(
-      '⚠ Gemini returned a response but no image data in candidates.'
-    );
+    console.warn('⚠ Gemini returned a response but no image data in candidates.');
     return null;
   } catch (err) {
-    // Log the error without exposing the API key
-    const safeMessage = (err.message || String(err))
-      .replace(process.env.GEMINI_API_KEY || '', '[REDACTED]');
-    console.error(`⚠ Gemini image enhancement failed: ${safeMessage}`);
+    console.warn(`⚠ Gemini image enhancement skipped: ${redactError(err)}`);
     return null;
   }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 // analyzeProductImage
-//
-// Sends the uploaded product image to Gemini for visual analysis.
-// Returns a structured text description of the craft, or null on failure.
-//
-// This function is INDEPENDENT of enhanceProductImage.
 // ═════════════════════════════════════════════════════════════════════════════
 async function analyzeProductImage(imageBuffer, mimeType) {
   try {
-    const ai = getClient();
     const base64Data = imageBuffer.toString('base64');
 
-    const response = await ai.models.generateContent({
-      model: IMAGE_MODEL,
+    const response = await generateWithFallback((model) => ({
+      model,
       contents: [
         {
           role: 'user',
@@ -141,12 +326,11 @@ async function analyzeProductImage(imageBuffer, mimeType) {
             {
               text:
                 'Analyze this artisan handicraft product image. Identify and describe:\n' +
-                '1. Type of craft (e.g., pottery, textile, painting, woodwork)\n' +
-                '2. Materials visible (e.g., clay, silk, natural dyes, wood)\n' +
-                '3. Techniques used (e.g., hand-painted, woven, carved)\n' +
-                '4. Colors and patterns\n' +
-                '5. Cultural or regional origin if identifiable\n' +
-                '6. Approximate quality and craftsmanship level\n' +
+                '1. Exact product item (e.g., clay flower pot, bamboo pen stand, ceramic mug, handloom saree)\n' +
+                '2. Type of craft and best matching category\n' +
+                '3. Materials visible (e.g., clay, terracotta, silk, natural dyes, wood, bamboo)\n' +
+                '4. Techniques used (e.g., hand-painted, woven, carved, wheel-thrown)\n' +
+                '5. Colors, patterns, and cultural/regional style\n' +
                 'Provide a structured, concise analysis.',
             },
             {
@@ -161,7 +345,7 @@ async function analyzeProductImage(imageBuffer, mimeType) {
       config: {
         responseModalities: ['TEXT'],
       },
-    });
+    }));
 
     const text = response.text || '';
     if (text) {
@@ -169,18 +353,13 @@ async function analyzeProductImage(imageBuffer, mimeType) {
     }
     return text || null;
   } catch (err) {
-    const safeMessage = (err.message || String(err))
-      .replace(process.env.GEMINI_API_KEY || '', '[REDACTED]');
-    console.error(`⚠ Gemini image analysis failed: ${safeMessage}`);
+    console.error(`⚠ Gemini image analysis failed: ${redactError(err)}`);
     return null;
   }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 // extractProductAttributes
-//
-// Interprets the speech-to-text transcript from AssemblyAI and extracts
-// structured e-commerce handicraft attributes.
 // ═════════════════════════════════════════════════════════════════════════════
 async function extractProductAttributes(transcriptText, languageCode = 'en') {
   if (!transcriptText || !transcriptText.trim()) {
@@ -197,7 +376,6 @@ async function extractProductAttributes(transcriptText, languageCode = 'en') {
   }
 
   try {
-    const ai = getClient();
     const prompt = `You are an expert in Indian and global handicrafts and artisan e-commerce.
 An artisan provided the following spoken voice description of their handcrafted product (transcribed from audio in language: ${languageCode}):
 
@@ -208,25 +386,22 @@ Extract and infer the product attributes. You MUST respond with ONLY a valid JSO
   "description": "An engaging, detailed e-commerce product description highlighting cultural heritage, design, and artisan story based on what they described",
   "language_original": "${languageCode}",
   "material": "Comma-separated materials used (e.g., Terracotta clay, Natural dyes, Silk)",
-  "craft_type": "Specific craft name (e.g., Madhubani Painting, Blue Pottery, Brass Dokra)",
+  "craft_type": "Specific craft name (e.g., Terracotta Pottery, Bamboo Weaving, Madhubani Painting — never just 'Handicraft')",
   "production": {
     "time_days": integer estimate of production time in days (e.g., 3, 7, 14),
     "technique": "Specific crafting technique (e.g., Wheel throwing and pit firing, Hand embroidery)"
   }
 }`;
 
-    const response = await ai.models.generateContent({
-      model: IMAGE_MODEL,
+    const response = await generateWithFallback((model) => ({
+      model,
       contents: prompt,
       config: {
         responseModalities: ['TEXT'],
       },
-    });
+    }));
 
-    let rawText = (response.text || '').trim();
-    rawText = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
-
-    const parsed = JSON.parse(rawText);
+    const parsed = parseJsonResponse(response.text);
     return {
       description: parsed.description || transcriptText,
       language_original: parsed.language_original || languageCode || 'en',
@@ -238,28 +413,125 @@ Extract and infer the product attributes. You MUST respond with ONLY a valid JSO
       },
     };
   } catch (err) {
-    const safeMessage = (err.message || String(err))
-      .replace(process.env.GEMINI_API_KEY || '', '[REDACTED]');
-    console.error(`⚠ Gemini attribute extraction failed: ${safeMessage}`);
+    console.error(`⚠ Gemini attribute extraction failed: ${redactError(err)}`);
+    const inferred = inferCraftMetadataFromText(transcriptText);
     return {
       description: transcriptText,
       language_original: languageCode || 'en',
-      material: 'Traditional artisan materials',
-      craft_type: 'Handicraft',
+      material: inferred?.material || 'Traditional artisan materials',
+      craft_type: inferred?.craft_type || 'Handicraft',
       production: {
         time_days: 5,
-        technique: 'Handcrafted',
+        technique: inferred?.production_technique || 'Handcrafted',
       },
     };
   }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// calculateDynamicFallbackPricing
+// generateCatalogueFields
 //
-// Generates realistic, tailored pricing intelligence based on the product's
-// specific materials, craftsmanship category, and production time in days.
-// Used when Gemini API is unavailable or as a robust baseline.
+// Single multimodal Gemini call combining the product image + voice context,
+// with deterministic text inference fallback if Gemini is unreachable.
+// ═════════════════════════════════════════════════════════════════════════════
+async function generateCatalogueFields({ imageBuffer = null, mimeType = 'image/jpeg', existingRow = {} } = {}) {
+  const voiceContext = [
+    existingRow.description ? `Artisan Description: ${existingRow.description}` : '',
+    existingRow.craft_type && existingRow.craft_type !== 'Handicraft' ? `Craft Type: ${existingRow.craft_type}` : '',
+    existingRow.material && existingRow.material !== 'Traditional artisan materials' ? `Material: ${existingRow.material}` : '',
+    existingRow.language_original ? `Original Language: ${existingRow.language_original}` : '',
+  ].filter(Boolean).join('\n');
+
+  try {
+    const parts = [
+      {
+        text:
+          'You are an expert e-commerce cataloguer for authentic Indian handicrafts.\n' +
+          'Inspect the product image (if provided) and the artisan context below, and generate marketplace-ready catalogue metadata.\n\n' +
+          (voiceContext ? `${voiceContext}\n\n` : '') +
+          `Choose "category" strictly as the single best fit from: ${ALLOWED_CATEGORIES.join(', ')}.\n` +
+          'Rules:\n' +
+          '- "product_name" MUST identify the specific item clearly (e.g., "Handcrafted Terracotta Flower Pot", "Handwoven Bamboo Pen Stand", "Madhubani Painted Ceramic Vase"). NEVER return generic "Handicraft" or "Artisan Handicraft Product" when the item is visible or mentioned.\n' +
+          '- "craft_type" must be specific (e.g., "Terracotta Pottery", "Bamboo Weaving", not just "Handicraft").\n' +
+          '- "material" must list the primary materials visible or described.\n' +
+          '- "keywords" must contain 5 to 8 concise buyer search keywords.\n' +
+          '- "description" must be an engaging 2-3 sentence e-commerce description combining what is visible in the photo and the artisan story.\n\n' +
+          'Return ONLY a valid JSON object (no markdown, no code fences, no extra text):\n' +
+          '{\n' +
+          '  "product_name": "...",\n' +
+          '  "category": "...",\n' +
+          '  "craft_type": "...",\n' +
+          '  "material": "...",\n' +
+          '  "keywords": ["..."],\n' +
+          '  "description": "..."\n' +
+          '}',
+      },
+    ];
+
+    if (imageBuffer && Buffer.isBuffer(imageBuffer) && imageBuffer.length > 0) {
+      parts.push({
+        inlineData: {
+          mimeType: mimeType || 'image/jpeg',
+          data: imageBuffer.toString('base64'),
+        },
+      });
+    }
+
+    const response = await generateWithFallback((model) => ({
+      model,
+      contents: [{ role: 'user', parts }],
+      config: { responseModalities: ['TEXT'] },
+    }));
+
+    const parsed = parseJsonResponse(response.text);
+    const category = ALLOWED_CATEGORIES.includes(parsed.category)
+      ? parsed.category
+      : (parsed.category || existingRow.category || 'Handicrafts');
+
+    console.log(`✅ Gemini catalogue generation succeeded: "${parsed.product_name}" [${category}]`);
+
+    return {
+      product_name: parsed.product_name || existingRow.product_name || 'Handcrafted Artisan Item',
+      category,
+      craft_type: parsed.craft_type || existingRow.craft_type || 'Handicraft',
+      material: parsed.material || existingRow.material || 'Traditional artisan materials',
+      keywords: Array.isArray(parsed.keywords) && parsed.keywords.length > 0
+        ? parsed.keywords
+        : ['handicraft', 'artisan', 'handmade'],
+      description: parsed.description || existingRow.description || 'A beautifully handcrafted artisan product.',
+    };
+  } catch (err) {
+    console.warn(`⚠ Gemini catalogue generation fell back to local inference: ${redactError(err)}`);
+    const combinedText = `${existingRow.product_name || ''} ${existingRow.description || ''} ${existingRow.craft_type || ''} ${existingRow.material || ''}`;
+    const inferred = inferCraftMetadataFromText(combinedText);
+
+    const existingNameValid = existingRow.product_name && !['handicraft', 'artisan handicraft product'].includes(existingRow.product_name.trim().toLowerCase());
+    const existingCraftValid = existingRow.craft_type && existingRow.craft_type.trim().toLowerCase() !== 'handicraft';
+    const existingMaterialValid = existingRow.material && existingRow.material.trim().toLowerCase() !== 'traditional artisan materials';
+
+    return {
+      product_name: existingNameValid
+        ? existingRow.product_name
+        : (inferred?.product_name || (existingCraftValid ? existingRow.craft_type : 'Handcrafted Artisan Product')),
+      category: (existingRow.category && existingRow.category !== 'Handicrafts')
+        ? existingRow.category
+        : (inferred?.category || 'Handicrafts'),
+      craft_type: existingCraftValid
+        ? existingRow.craft_type
+        : (inferred?.craft_type || 'Handicraft'),
+      material: existingMaterialValid
+        ? existingRow.material
+        : (inferred?.material || 'Traditional artisan materials'),
+      keywords: Array.isArray(existingRow.keywords) && existingRow.keywords.length > 0
+        ? existingRow.keywords
+        : (inferred?.keywords || ['handicraft', 'artisan', 'handmade']),
+      description: existingRow.description || 'A beautifully handcrafted artisan product.',
+    };
+  }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// calculateDynamicFallbackPricing
 // ═════════════════════════════════════════════════════════════════════════════
 function calculateDynamicFallbackPricing(product = {}) {
   const days = Math.max(1, Number(product.production_time_days) || 3);
@@ -268,10 +540,7 @@ function calculateDynamicFallbackPricing(product = {}) {
   const name = product.product_name || 'Handcrafted item';
   const technique = product.production_technique || 'Traditional artisan handcrafting';
 
-  // Base daily labor rate for Indian skilled artisans (~₹400/day)
   const laborCost = days * 400;
-
-  // Material cost estimation based on category / materials
   const textLower = `${craft} ${mat} ${name} ${product.category || ''}`.toLowerCase();
   let materialCost = 350;
 
@@ -283,7 +552,7 @@ function calculateDynamicFallbackPricing(product = {}) {
     materialCost = 1600;
   } else if (textLower.includes('wood') || textLower.includes('sandalwood') || textLower.includes('rosewood') || textLower.includes('teak') || textLower.includes('carving')) {
     materialCost = 550;
-  } else if (textLower.includes('pottery') || textLower.includes('terracotta') || textLower.includes('clay') || textLower.includes('ceramic')) {
+  } else if (textLower.includes('pottery') || textLower.includes('terracotta') || textLower.includes('clay') || textLower.includes('ceramic') || textLower.includes('flower pot')) {
     materialCost = 250;
   } else if (textLower.includes('leather') || textLower.includes('mojari') || textLower.includes('shantiniketan')) {
     materialCost = 650;
@@ -315,9 +584,6 @@ function calculateDynamicFallbackPricing(product = {}) {
 
 // ═════════════════════════════════════════════════════════════════════════════
 // generatePricingIntelligence
-//
-// Calls Gemini with complete product context to generate real-time, bespoke
-// pricing intelligence and bullet points tailored specifically to this craft.
 // ═════════════════════════════════════════════════════════════════════════════
 async function generatePricingIntelligence(product = {}) {
   const {
@@ -331,7 +597,6 @@ async function generatePricingIntelligence(product = {}) {
   } = product;
 
   try {
-    const ai = getClient();
     const prompt = `You are a handicraft pricing and market intelligence specialist for Indian artisan e-commerce.
 Analyze this specific artisan handcrafted product:
 - Product Name: ${product_name || 'Handcrafted Artisan Item'}
@@ -370,17 +635,15 @@ You MUST respond with ONLY a valid JSON object (no markdown formatting, no code 
   ]
 }`;
 
-    const response = await ai.models.generateContent({
-      model: IMAGE_MODEL,
+    const response = await generateWithFallback((model) => ({
+      model,
       contents: prompt,
       config: {
         responseModalities: ['TEXT'],
       },
-    });
+    }));
 
-    let rawText = (response.text || '').trim();
-    rawText = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
-    const parsed = JSON.parse(rawText);
+    const parsed = parseJsonResponse(response.text);
 
     if (
       parsed.estimated_cost &&
@@ -400,11 +663,9 @@ You MUST respond with ONLY a valid JSON object (no markdown formatting, no code 
       };
     }
   } catch (err) {
-    const safeMessage = (err.message || String(err)).replace(process.env.GEMINI_API_KEY || '', '[REDACTED]');
-    console.warn(`⚠ Gemini pricing generation notice: ${safeMessage}`);
+    console.warn(`⚠ Gemini pricing generation notice: ${redactError(err)}`);
   }
 
-  // Robust fallback tailored to this specific craft
   return calculateDynamicFallbackPricing(product);
 }
 
@@ -412,8 +673,9 @@ module.exports = {
   enhanceProductImage,
   analyzeProductImage,
   extractProductAttributes,
+  generateCatalogueFields,
   generatePricingIntelligence,
   calculateDynamicFallbackPricing,
+  inferCraftMetadataFromText,
   mimeToExtension,
 };
-

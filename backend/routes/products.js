@@ -16,8 +16,8 @@ const {
 } = require('../utils/mediaStore');
 const {
   enhanceProductImage,
-  analyzeProductImage,
   extractProductAttributes,
+  generateCatalogueFields,
   generatePricingIntelligence,
 } = require('../utils/geminiService');
 const { transcribeAudio } = require('../utils/assemblyService');
@@ -479,94 +479,54 @@ router.post('/:id/catalogue', authMiddleware, requireRole('artisan'), async (req
       return errorResponse(res, 403, 'You do not have permission to modify this product');
     }
 
-    let catalogueFields = null;
-
-    // ─── Attempt Gemini-powered catalogue generation from image ──────
+    let loadedImage = null;
     const imageUrl = row.images_enhanced_url || row.images_original_url;
     if (imageUrl) {
       try {
-        const loadedImage = await loadImageBufferFromUrl(imageUrl);
-        if (loadedImage) {
-          const analysis = await analyzeProductImage(loadedImage.buffer, loadedImage.mimeType);
-
-          if (analysis) {
-            const { GoogleGenAI } = require('@google/genai');
-            const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-
-            const structuredResponse = await ai.models.generateContent({
-              model: 'gemini-3.6-flash',
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text:
-                        'Based on the following analysis of an artisan handicraft product, generate catalogue fields in STRICT JSON format (no markdown, no code fences, no extra text).\n\n' +
-                        'Analysis:\n' + analysis + '\n\n' +
-                        'Return ONLY a JSON object with exactly these fields:\n' +
-                        '{\n' +
-                        '  "product_name": "A concise, marketable product title",\n' +
-                        '  "category": "A single product category",\n' +
-                        '  "keywords": ["array", "of", "search", "keywords"],\n' +
-                        '  "description": "A compelling product description for e-commerce"\n' +
-                        '}',
-                    },
-                  ],
-                },
-              ],
-              config: {
-                responseModalities: ['TEXT'],
-              },
-            });
-
-            const responseText = (structuredResponse.text || '').trim();
-            const jsonStr = responseText.replace(/^```(?:json)?\n?/i, '').replace(/\n?```$/i, '').trim();
-
-            try {
-              catalogueFields = JSON.parse(jsonStr);
-              console.log('✅ Gemini catalogue generation succeeded');
-            } catch (parseErr) {
-              console.warn('⚠ Gemini returned non-JSON catalogue response:', responseText.substring(0, 200));
-            }
-          }
-        }
-      } catch (geminiErr) {
-        console.warn('⚠ Gemini catalogue generation failed:', geminiErr.message || geminiErr);
+        loadedImage = await loadImageBufferFromUrl(imageUrl);
+      } catch (imgErr) {
+        console.warn('⚠ Could not load product image for catalogue generation:', imgErr.message || imgErr);
       }
     }
 
-    // ─── Fallback: use existing product data or sensible defaults ────
-    if (!catalogueFields) {
-      console.warn('⚠ Using fallback catalogue data (Gemini unavailable or no image)');
-      catalogueFields = {
-        product_name: row.product_name || row.craft_type || 'Artisan Handicraft Product',
-        category: row.category || 'Handicrafts',
-        keywords: row.keywords || ['handicraft', 'artisan', 'handmade'],
-        description: row.description || 'A beautifully handcrafted artisan product.',
-      };
-    }
+    const result = await generateCatalogueFields({
+      imageBuffer: loadedImage?.buffer || null,
+      mimeType: loadedImage?.mimeType || 'image/jpeg',
+      existingRow: row,
+    });
 
-    const result = {
-      product_name: catalogueFields.product_name || 'Artisan Handicraft Product',
-      category: catalogueFields.category || 'Handicrafts',
-      keywords: Array.isArray(catalogueFields.keywords) ? catalogueFields.keywords : ['handicraft', 'artisan', 'handmade'],
-      description: catalogueFields.description || 'A beautifully handcrafted artisan product.',
-    };
+    // Upgrade generic/missing craft_type and material with detected values
+    const nextCraftType = (!row.craft_type || row.craft_type.trim().toLowerCase() === 'handicraft')
+      ? (result.craft_type || row.craft_type || 'Handicraft')
+      : row.craft_type;
+    const nextMaterial = (!row.material || row.material.trim().toLowerCase() === 'traditional artisan materials')
+      ? (result.material || row.material || 'Traditional artisan materials')
+      : row.material;
 
     await pool.query(
       `UPDATE products
-       SET product_name = $1, category = $2, keywords = $3, description = $4
-       WHERE product_id = $5`,
+       SET product_name = $1, category = $2, keywords = $3, description = $4,
+           craft_type = $5, material = $6
+       WHERE product_id = $7`,
       [
         result.product_name,
         result.category,
         result.keywords,
         result.description,
+        nextCraftType,
+        nextMaterial,
         req.params.id,
       ]
     );
 
-    res.status(200).json(result);
+    res.status(200).json({
+      product_name: result.product_name,
+      category: result.category,
+      craft_type: nextCraftType,
+      material: nextMaterial,
+      keywords: result.keywords,
+      description: result.description,
+    });
   } catch (err) {
     console.error('Catalogue generation error:', err);
     return errorResponse(res, 500, 'Failed to generate catalogue fields');

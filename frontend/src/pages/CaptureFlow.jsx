@@ -435,6 +435,15 @@ export default function CaptureFlow({ toast }) {
       setLoadingStepIdx(2);
       await new Promise(r => setTimeout(r, 400));
 
+      const resolvedMaterial =
+        (voiceResult?.material && voiceResult.material.toLowerCase() !== 'traditional artisan materials')
+          ? voiceResult.material
+          : (catRes.material || voiceResult?.material || '');
+      const resolvedCraftType =
+        (voiceResult?.craft_type && voiceResult.craft_type.toLowerCase() !== 'handicraft')
+          ? voiceResult.craft_type
+          : (catRes.craft_type || voiceResult?.craft_type || '');
+
       // PRICE: GET /products/:id/price
       // Response: { pricing: { estimated_cost, market_range_low, market_range_high,
       //             recommended_price, confidence, reasoning[] } }
@@ -444,8 +453,8 @@ export default function CaptureFlow({ toast }) {
         ...voiceResult,
         product_name: catRes?.product_name || product?.product_name,
         category: catRes?.category || product?.category,
-        craft_type: voiceResult?.craft_type || product?.craft_type,
-        material: voiceResult?.material || product?.material,
+        craft_type: resolvedCraftType || product?.craft_type,
+        material: resolvedMaterial || product?.material,
         production_time_days: voiceResult?.production?.time_days,
         production_technique: voiceResult?.production?.technique,
       });
@@ -456,8 +465,8 @@ export default function CaptureFlow({ toast }) {
         product_name: catRes.product_name || '',
         category: catRes.category || '',
         description: catRes.description || '',
-        material: voiceResult?.material || '',
-        craft_type: voiceResult?.craft_type || '',
+        material: resolvedMaterial,
+        craft_type: resolvedCraftType,
         production_time_days: voiceResult?.production?.time_days ?? '',
         production_technique: voiceResult?.production?.technique || '',
         recommended_price: priceRes.pricing?.recommended_price ?? '',
